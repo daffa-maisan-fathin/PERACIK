@@ -1,23 +1,3 @@
-"""
-dataset.py
-----------
-Memuat dataset resep minuman profesional (sumber: Kaggle -
-"Coffee Shop Chain Recipes and Prices" oleh deryae0) dan memanfaatkannya
-sebagai REFERENSI (grounding) bagi AI saat meracik resep baru.
-
-Pendekatan ini adalah bentuk sederhana dari Retrieval-Augmented Generation
-(RAG): sebelum meminta Gemini membuat resep, sistem terlebih dahulu MENCARI
-1-2 resep paling relevan dari dataset asli berdasarkan kemiripan kategori
-bahan, lalu menyisipkan contoh nyata itu ke dalam prompt. Dengan begitu,
-proporsi/takaran yang disarankan AI tidak murni karangan, tetapi terinspirasi
-dari pola resep coffee shop sungguhan.
-
-Struktur dataset asli:
-- recipes.csv : drink_type, size, dan puluhan kolom takaran bahan
-                (mis. "milk (in cl)", "coffee dose (in number of espressos)")
-- prices.csv  : drink_type beserta harga per ukuran
-"""
-
 import csv
 import os
 
@@ -25,7 +5,6 @@ DATASET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset"
 RECIPES_PATH = os.path.join(DATASET_DIR, "recipes.csv")
 PRICES_PATH = os.path.join(DATASET_DIR, "prices.csv")
 
-# Kolom bahan di dataset -> kategori bahan (dipakai untuk pencocokan sederhana)
 KATEGORI_KOLOM = {
     "milk (in cl)": "susu",
     "coco milk (in cl)": "susu",
@@ -49,8 +28,6 @@ KATEGORI_KOLOM = {
     "speculoos (in ml)": "topping",
 }
 
-# Kata kunci bahasa sehari-hari (Indonesia/produk minimarket) -> kategori.
-# Dipakai untuk mendeteksi kategori dari input bebas pengguna.
 KATA_KUNCI_KATEGORI = {
     "susu": ["susu", "milk", "milku", "ultra milk", "frisian", "indomilk", "creamer"],
     "kopi": ["kopi", "coffee", "nescafe", "kapal api", "abc", "espresso", "americano", "good day", "torabika"],
@@ -76,7 +53,13 @@ def _kategori_bahan_user(bahan_input: str) -> set:
 
 def _load_csv(path):
     with open(path, newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
+        contoh = f.read(4096)
+        f.seek(0)
+        try:
+            dialect = csv.Sniffer().sniff(contoh, delimiters=",;")
+        except csv.Error:
+            dialect = csv.excel
+        return list(csv.DictReader(f, dialect=dialect))
 
 
 def _muat_dataset():
@@ -119,7 +102,6 @@ def _muat_dataset():
     return hasil
 
 
-# Cache di memori supaya CSV cuma dibaca sekali per proses server (bukan tiap request)
 _DATASET_CACHE = None
 
 
@@ -131,11 +113,6 @@ def get_dataset():
 
 
 def cari_referensi(bahan_input: str, n: int = 2):
-    """
-    Cari sampai n resep dari dataset yang kategorinya paling mirip dengan
-    bahan yang dimasukkan user. Hasil ini dipakai sebagai referensi (RAG)
-    di dalam prompt yang dikirim ke Gemini.
-    """
     kategori_user = _kategori_bahan_user(bahan_input)
     if not kategori_user:
         return []
@@ -152,7 +129,6 @@ def cari_referensi(bahan_input: str, n: int = 2):
 
 
 def format_referensi_untuk_prompt(daftar_referensi: list) -> str:
-    """Ubah hasil cari_referensi() jadi teks siap sisip ke dalam prompt Gemini."""
     if not daftar_referensi:
         return ""
 

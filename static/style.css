@@ -183,7 +183,7 @@ button#btn-racik:hover {
 }
 
 .tips-box, .referensi-box {
-  background-color: #3b2b20; /* Coklat gelap pudar */
+  background-color: #3b2b20; 
   padding: 15px;
   border-radius: 8px;
   font-size: 0.9rem;

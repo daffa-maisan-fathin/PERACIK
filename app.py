@@ -15,11 +15,13 @@ Alur:
 import os
 import json
 import re
+import time
 import numpy as np
 
 from flask import Flask, request, jsonify, render_template
 from dotenv import load_dotenv
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 from tensorflow.keras.models import load_model
 
 import database
@@ -33,20 +35,19 @@ load_dotenv()  # baca file .env untuk GEMINI_API_KEY
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 if not GEMINI_API_KEY:
     print("[WARNING] GEMINI_API_KEY belum di-set. Isi file .env terlebih dahulu.")
+    client = None
 else:
-    genai.configure(api_key=GEMINI_API_KEY)
+    # Menggunakan Client dari SDK baru google-genai
+    client = genai.Client(api_key=GEMINI_API_KEY)
 
+# Model lama (1.5 dan 2.5 flash) sudah tidak tersedia untuk pengguna baru (404 NOT_FOUND).
+# Kalau nanti 404 lagi, cek daftar model dengan client.models.list().
 MODEL_NAME = "gemini-3.6-flash"
-model = genai.GenerativeModel(MODEL_NAME) if GEMINI_API_KEY else None
 
 app = Flask(__name__)
 
-# Inisialisasi database saat app pertama kali jalan
 database.init_db()
 
-# ----------------------------------------------------------------------------
-# Load Model ANN Keras
-# ----------------------------------------------------------------------------
 try:
     ann_model = load_model('barista_model.keras')
     print("[INFO] Model ANN barista_model.keras berhasil dimuat.")
@@ -55,9 +56,90 @@ except Exception as e:
     ann_model = None
 
 
-# ----------------------------------------------------------------------------
-# Prompt Engineering: persona "Barista Kreatif Anak Kos"
-# ----------------------------------------------------------------------------
+def _coba_model(model_name: str, prompt: str, max_percobaan: int = 3):
+    """
+    Panggil Gemini dengan retry otomatis kalau server sedang sibuk
+    (503 UNAVAILABLE) atau kena batas kuota sementara (429).
+    Jeda antar percobaan: 2 detik, 4 detik, 8 detik.
+    """
+    for percobaan in range(1, max_percobaan + 1):
+        try:
+            return client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json"
+                ),
+            )
+        except Exception as e:
+            pesan = str(e)
+            sementara = "503" in pesan or "UNAVAILABLE" in pesan or "429" in pesan
+            if sementara and percobaan < max_percobaan:
+                jeda = 2 ** percobaan
+                print(f"[GEMINI RETRY] Percobaan {percobaan} gagal ({pesan[:60]}...). Coba lagi {jeda} detik lagi.")
+                time.sleep(jeda)
+                continue
+            raise
+
+
+def _model_cadangan() -> list:
+    """
+    Ambil daftar model teks Gemini lain yang tersedia di API key (selain MODEL_NAME).
+    Model suara/gambar/live dibuang. Urutan: lite -> flash -> pro,
+    karena tiap keluarga model punya kapasitas server sendiri-sendiri.
+    """
+    dibuang = ("tts", "image", "live", "audio", "embedding", "robotics",
+               "computer-use", "native", "imagen", "veo", "aqa")
+    hasil = []
+    try:
+        for m in client.models.list():
+            nama = (m.name or "").replace("models/", "")
+            aksi = getattr(m, "supported_actions", None) or []
+            if (
+                nama.startswith("gemini")
+                and nama != MODEL_NAME
+                and "generateContent" in aksi
+                and not any(k in nama for k in dibuang)
+            ):
+                hasil.append(nama)
+    except Exception as e:
+        print(f"[GEMINI] Gagal mengambil daftar model cadangan: {e}")
+
+    def urutan(nama: str) -> int:
+        if "lite" in nama:
+            return 0
+        if "flash" in nama:
+            return 1
+        return 2
+
+    hasil.sort(key=urutan)
+    print(f"[GEMINI] Kandidat model cadangan: {hasil}")
+    return hasil
+
+
+def panggil_gemini(prompt: str):
+    """
+    Coba MODEL_NAME dulu (dengan retry). Kalau tetap sibuk/limit,
+    coba model flash lain satu per satu sebagai cadangan.
+    """
+    try:
+        return _coba_model(MODEL_NAME, prompt)
+    except Exception as e_utama:
+        pesan = str(e_utama)
+        sementara = "503" in pesan or "UNAVAILABLE" in pesan or "429" in pesan
+        if not sementara:
+            raise
+
+        terakhir = e_utama
+        for cadangan in _model_cadangan()[:5]:
+            try:
+                print(f"[GEMINI FALLBACK] Mencoba model cadangan: {cadangan}")
+                return _coba_model(cadangan, prompt, max_percobaan=2)
+            except Exception as e:
+                terakhir = e
+        raise terakhir
+
+
 def buat_prompt(bahan_input: str, prediksi_ann: str, preferensi: str, referensi_text: str = "") -> str:
     """
     Merancang prompt supaya Gemini berperan sebagai barista kreatif
@@ -123,9 +205,6 @@ def ekstrak_json(teks: str) -> dict:
     return json.loads(bersih)
 
 
-# ----------------------------------------------------------------------------
-# Routes
-# ----------------------------------------------------------------------------
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -140,23 +219,18 @@ def racik():
     if not bahan_input:
         return jsonify({"error": "Bahan tidak boleh kosong. Coba tulis dulu isi kulkas/lacimu!"}), 400
 
-    if model is None:
+    if client is None:
         return jsonify({"error": "GEMINI_API_KEY belum di-set di server."}), 500
 
-    # ------------------------------------------------------------------------
-    # Eksekusi Model ANN (Integrasi)
-    # ------------------------------------------------------------------------
     prediksi_kategori = "Signature Kosan"
     if ann_model:
         try:
-            # Karena di production kita butuh Scaler/Encoder asli dari train_ann.py,
-            # untuk simulasi integrasi ini kita buat dummy array sesuai input_shape ANN
             input_shape = ann_model.input_shape[1]
             dummy_input = np.zeros((1, input_shape), dtype='float32')
-            
+
             hasil_prediksi = ann_model.predict(dummy_input)
             kelas_prediksi = int(np.argmax(hasil_prediksi[0]))
-            
+
             # Map hasil angka ke teks kategori
             kategori_map = {0: "Kopi Ringan/Manis", 1: "Kopi Strong/Roast", 2: "Minuman Creamy/Susu"}
             prediksi_kategori = kategori_map.get(kelas_prediksi, f"Kategori {kelas_prediksi}")
@@ -172,20 +246,26 @@ def racik():
     prompt = buat_prompt(bahan_input, prediksi_kategori, preferensi, referensi_text)
 
     try:
-        response = model.generate_content(prompt)
+        print("[GEMINI] Sedang mengirim prompt ke Gemini...")
+
+        # Menggunakan client.models.generate_content & response_mime_type
+        response = panggil_gemini(prompt)
+
         teks_mentah = response.text
         resep = ekstrak_json(teks_mentah)
-    except json.JSONDecodeError:
+        print("[GEMINI SUCCESS] Resep berhasil diracik!")
+    except json.JSONDecodeError as e:
+        print(f"[ERROR JSON] Format respons tidak valid: {e}")
         return jsonify({"error": "AI membalas format yang tidak terbaca."}), 502
     except Exception as e:
+        print(f"[ERROR GEMINI] Gagal memanggil API: {e}")
         return jsonify({"error": f"Gagal menghubungi AI Engine: {str(e)}"}), 502
 
     if "error" in resep:
         return jsonify({"error": resep["error"]}), 422
 
-    # Sisipkan hasil prediksi ANN ke data resep agar bisa disimpan ke database
     resep["kategori_ann"] = prediksi_kategori
-    
+
     new_id = database.simpan_resep(bahan_input, resep, dataset.nama_referensi_saja(referensi))
     resep["id"] = new_id
     resep["referensi_dataset"] = dataset.nama_referensi_saja(referensi)

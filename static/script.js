@@ -1,7 +1,7 @@
 const el = (id) => document.getElementById(id);
 
 const bahanInput = el("bahan-input");
-const preferensiInput = el("preferensi-input"); // Tangkap elemen preferensi
+const preferensiInput = el("preferensi-input"); 
 const btnRacik = el("btn-racik");
 const btnText = el("btn-text");
 const pesanError = el("pesan-error");
